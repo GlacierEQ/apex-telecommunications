@@ -1,42 +1,125 @@
-"""Auto-generated tests for Autonomous Systems Engineering."""
-import sys
-from pathlib import Path
-sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
+"""Contract tests for provider evidence, not a live carrier deployment."""
 
-from apex_telecommunications.core import OperationReceipt, ContractEnforcer
+import unittest
+from dataclasses import replace
 
-def test_receipt_hash():
-    r = OperationReceipt("op1", "agent", "DEPLOY", "OK")
-    assert len(r.sha256) == 64
-    assert len(r.short_hash) == 12
+from apex_telecommunications.core import (
+    ContractEnforcer,
+    OperationReceipt,
+    ProviderObservation,
+)
 
-def test_enforcer_execute():
-    ce = ContractEnforcer()
-    receipt = ce.execute("op1", "agent", "BUILD")
-    assert receipt.result == "COMPLETED"
-    assert len(ce.receipt_chain) == 1
 
-def test_enforcer_precondition_pass():
-    ce = ContractEnforcer()
-    ce.register_precondition("DEPLOY", lambda ctx: ctx == "ready")
-    receipt = ce.execute("op1", "agent", "DEPLOY", context="ready")
-    assert receipt.result == "COMPLETED"
+class ContractTests(unittest.TestCase):
+    def setUp(self):
+        self.enforcer = ContractEnforcer()
 
-def test_enforcer_precondition_fail():
-    ce = ContractEnforcer()
-    ce.register_precondition("DEPLOY", lambda ctx: ctx == "ready")
-    import pytest
-    with pytest.raises(ValueError):
-        ce.execute("op1", "agent", "DEPLOY", context="not_ready")
+    def route(self, states):
+        sent, reads = [], []
+        states = iter(states)
 
-def test_chain_integrity():
-    ce = ContractEnforcer()
-    ce.execute("op1", "a", "STEP1")
-    ce.execute("op2", "a", "STEP2")
-    assert ce.verify_chain_integrity()
+        def submit(operation_id, operator, action, context):
+            sent.append((operation_id, operator, action, context))
+            return ProviderObservation(operation_id, action, "call-102", "queued")
 
-def test_receipt_deterministic():
-    r1 = OperationReceipt("op1", "a", "X", "OK", timestamp=1000.0)
-    r2 = OperationReceipt("op1", "a", "X", "OK", timestamp=1000.0)
-    assert r1.sha256 == r2.sha256
+        def read_back(provider_id):
+            reads.append(provider_id)
+            item = next(states)
+            if isinstance(item, Exception):
+                raise item
+            if isinstance(item, ProviderObservation):
+                return item
+            return ProviderObservation("op1", "CALL", provider_id, item)
 
+        self.enforcer.register_route("CALL", submit, read_back)
+        return sent, reads
+
+    def test_unwired_call_does_not_complete(self):
+        receipt = self.enforcer.execute("op1", "casey", "CALL")
+        self.assertEqual(receipt.result, "BLOCKED")
+        self.assertEqual(receipt.reason, "NO_PROVIDER_ROUTE")
+        self.assertIsNone(receipt.provider_id)
+
+    def test_queued_or_ringing_is_not_completed(self):
+        sent, reads = self.route(["ringing", "completed"])
+        receipt = self.enforcer.execute("op1", "casey", "CALL")
+        self.assertEqual(receipt.result, "SUBMITTED")
+        self.assertEqual(self.enforcer.reconcile("op1").result, "COMPLETED")
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(reads, ["call-102", "call-102"])
+
+    def test_terminal_status_is_read_back(self):
+        sent, reads = self.route(["completed"])
+        receipt = self.enforcer.execute("op1", "casey", "CALL")
+        self.assertEqual(receipt.result, "COMPLETED")
+        self.assertEqual(receipt.provider_id, "call-102")
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(reads, ["call-102"])
+
+    def test_provider_failure_is_not_completion(self):
+        self.route(["failed"])
+        self.assertEqual(self.enforcer.execute("op1", "casey", "CALL").result, "FAILED")
+
+    def test_timeout_does_not_resubmit(self):
+        sent, reads = self.route([TimeoutError("private provider details"), "completed"])
+        receipt = self.enforcer.execute("op1", "casey", "CALL")
+        self.assertEqual(receipt.result, "UNCONFIRMED")
+        self.assertEqual(receipt.reason, "READBACK_UNVERIFIED")
+        self.assertIs(self.enforcer.execute("op1", "casey", "CALL"), receipt)
+        self.assertEqual(self.enforcer.reconcile("op1").result, "COMPLETED")
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(len(reads), 2)
+
+    def test_submission_timeout_stays_unconfirmed_without_resubmitting(self):
+        attempts, reads = [], []
+
+        def submit(*args):
+            attempts.append(args)
+            raise TimeoutError("provider outcome unknown")
+
+        self.enforcer.register_route("CALL", submit, reads.append)
+        receipt = self.enforcer.execute("op1", "casey", "CALL")
+        self.assertEqual(receipt.result, "UNCONFIRMED")
+        self.assertEqual(receipt.reason, "SUBMISSION_UNVERIFIED")
+        self.assertIs(self.enforcer.execute("op1", "casey", "CALL"), receipt)
+        self.assertIs(self.enforcer.reconcile("op1"), receipt)
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(reads, [])
+
+    def test_different_provider_id_cannot_prove_completion(self):
+        self.route([ProviderObservation("op1", "CALL", "foreign", "completed")])
+        self.assertEqual(self.enforcer.execute("op1", "casey", "CALL").result, "UNCONFIRMED")
+
+    def test_different_operation_cannot_prove_completion(self):
+        self.route([ProviderObservation("other", "CALL", "call-102", "completed")])
+        self.assertEqual(self.enforcer.execute("op1", "casey", "CALL").result, "UNCONFIRMED")
+
+    def test_precondition_blocks_provider_use(self):
+        sent, reads = self.route(["completed"])
+        self.enforcer.register_precondition("CALL", lambda ctx: ctx == "ready")
+        with self.assertRaises(ValueError):
+            self.enforcer.execute("op1", "casey", "CALL", "not-ready")
+        self.assertEqual((sent, reads), ([], []))
+
+    def test_operation_identity_conflict_cannot_dispatch(self):
+        sent, _ = self.route(["completed"])
+        self.enforcer.execute("op1", "casey", "CALL")
+        with self.assertRaises(ValueError):
+            self.enforcer.execute("op1", "another", "CALL")
+        self.assertEqual(len(sent), 1)
+
+    def test_hash_binds_receipt_fields_and_prior_link(self):
+        original = OperationReceipt("op", "casey", "CALL", "SUBMITTED", 1000.0, "call-1")
+        self.assertEqual(original.sha256, replace(original).sha256)
+        self.assertNotEqual(original.sha256, replace(original, result="COMPLETED").sha256)
+        self.assertNotEqual(original.sha256, replace(original, operator="another").sha256)
+        self.assertNotEqual(original.sha256, replace(original, provider_id="call-2").sha256)
+        self.route(["completed"])
+        self.enforcer.execute("op1", "casey", "CALL")
+        self.assertTrue(self.enforcer.verify_chain_integrity())
+        first, second = self.enforcer.receipt_chain
+        self.assertEqual(second.previous_sha256, first.sha256)
+
+    def test_action_mismatch_is_not_completion(self):
+        self.route([ProviderObservation("op1", "TRANSFER", "call-102", "completed")])
+        self.assertEqual(self.enforcer.execute("op1", "casey", "CALL").result, "UNCONFIRMED")
