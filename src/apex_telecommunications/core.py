@@ -22,6 +22,10 @@ class ProviderObservation:
     status: ProviderState
 
 
+class ProviderAdapterError(RuntimeError):
+    """Wrap vendor-specific transport or decoding errors at the adapter boundary."""
+
+
 Submit = Callable[[str, str, str, Any], ProviderObservation]
 ReadBack = Callable[[str], ProviderObservation]
 
@@ -97,7 +101,7 @@ class ContractEnforcer:
                 if not self._matches(submission, operation_id, action):
                     raise ValueError("Uncorrelated provider submission")
                 provider_id = submission.provider_id
-            except Exception:
+            except (OSError, ValueError, ProviderAdapterError):
                 result: State = "UNCONFIRMED"
                 reason = "SUBMISSION_UNVERIFIED"
             else:
@@ -132,7 +136,7 @@ class ContractEnforcer:
             observed = read_back(provider_id)
             if not cls._matches(observed, operation_id, action, provider_id):
                 raise ValueError("Uncorrelated provider readback")
-        except Exception:
+        except (OSError, ValueError, ProviderAdapterError):
             return "UNCONFIRMED", "READBACK_UNVERIFIED"
         if observed.status == "completed":
             return "COMPLETED", None
