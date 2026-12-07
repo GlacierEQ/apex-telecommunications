@@ -1,3 +1,3 @@
-"""Production-grade Apex Telecommunications system with strict contract enforcement, receipt-backed operations, and verified test coverage."""
+"""Telecom operation contracts and provider-verified receipts."""
 
 __version__ = "1.0.0"

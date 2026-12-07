@@ -1,6 +1,12 @@
 # apex-telecommunications
 APEX Telecommunications Regional Platform — provider-agnostic voice/SMS intelligence and execution. Pipecat stays upstream-clean; GlacierEQ owns the cognition layer.
 
+## Telecom execution status
+
+Without a provider route, a call returns `BLOCKED`. Submission is not completion. A route requires separate submit and provider readback functions. Use `reconcile(operation_id)` to read back without redialing. Matching provider terminal status is required for success. A completed call alone does not prove a transfer connected to a human. Deduplication is in-process only. No live carrier adapter is wired.
+
+Run `PYTHONPATH=src python3 -m unittest discover -s tests -v`.
+
 ### Machine–Mesh Protocol Manifest
 
 <!-- glacier-eq-protocol:start -->
