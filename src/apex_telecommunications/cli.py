@@ -13,6 +13,14 @@ from .telecom_math import (
     normalize_e164,
     required_channels_for_gos,
 )
+from .voice import (
+    analyze_vad_frames,
+    decode_wav_pcm16,
+    detect_dtmf_sequence,
+    encode_wav_pcm16,
+    pcm16_to_ulaw,
+    synthesize_dtmf,
+)
 
 
 def _cmd_erlang(args: argparse.Namespace) -> dict[str, Any]:
@@ -57,6 +65,36 @@ def _cmd_verify_chain(args: argparse.Namespace) -> dict[str, Any]:
         store.close()
 
 
+def _cmd_voice_dtmf(args: argparse.Namespace) -> dict[str, Any]:
+    samples = synthesize_dtmf(args.digits, sample_rate=8000)
+    wav_bytes = encode_wav_pcm16(samples, sample_rate=8000)
+    out_path = Path(args.out)
+    out_path.write_bytes(wav_bytes)
+    ulaw_bytes = pcm16_to_ulaw(samples)
+    detected = detect_dtmf_sequence(samples, sample_rate=8000)
+    return {
+        "digits": args.digits,
+        "detected": detected,
+        "wav_bytes": len(wav_bytes),
+        "ulaw_bytes": len(ulaw_bytes),
+        "out": str(out_path),
+    }
+
+
+def _cmd_voice_vad(args: argparse.Namespace) -> dict[str, Any]:
+    wav_bytes = Path(args.wav).read_bytes()
+    samples, sample_rate = decode_wav_pcm16(wav_bytes)
+    vad_frames = analyze_vad_frames(samples, sample_rate=sample_rate)
+    speech_frames = sum(1 for frame in vad_frames if frame.is_speech)
+    return {
+        "wav": args.wav,
+        "sample_rate": sample_rate,
+        "total_frames": len(vad_frames),
+        "speech_frames": speech_frames,
+        "detected_dtmf": detect_dtmf_sequence(samples, sample_rate=sample_rate),
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="apex-telecom")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -76,6 +114,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_verify = sub.add_parser("verify-chain")
     p_verify.add_argument("--db", required=True)
 
+    p_dtmf = sub.add_parser("voice-dtmf")
+    p_dtmf.add_argument("digits")
+    p_dtmf.add_argument("--out", required=True)
+
+    p_vad = sub.add_parser("voice-vad")
+    p_vad.add_argument("--wav", required=True)
+
     return parser
 
 
@@ -87,6 +132,8 @@ def main(argv: list[str] | None = None) -> int:
         "sms": _cmd_sms,
         "e164": _cmd_e164,
         "verify-chain": _cmd_verify_chain,
+        "voice-dtmf": _cmd_voice_dtmf,
+        "voice-vad": _cmd_voice_vad,
     }
     payload = dispatch[args.command](args)
     print(json.dumps(payload, indent=2))
