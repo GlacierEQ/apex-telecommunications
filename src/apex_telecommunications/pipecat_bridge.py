@@ -9,7 +9,7 @@ from typing import Literal, Protocol
 
 from .cognition import CompliancePolicy, PipecatBridgeEvent, TurnAssessment, classify_utterance
 from .core import ContractEnforcer, OperationReceipt, ProviderObservation, ReadBack, Submit
-from .voice import encode_wav_pcm16, synthesize_dtmf
+from .voice import bytes_to_pcm16, encode_wav_pcm16, synthesize_dtmf
 
 
 class VoiceProviderUnavailableError(RuntimeError):
@@ -56,9 +56,10 @@ class PiperTtsAdapter:
         )
         if proc.returncode != 0 or not proc.stdout:
             raise VoiceProviderUnavailableError(proc.stderr.decode("utf-8", "replace"))
+        pcm_samples = bytes_to_pcm16(proc.stdout)
         return VoiceSynthesisResult(
             provider=self.name,
-            audio_bytes=proc.stdout,
+            audio_bytes=encode_wav_pcm16(pcm_samples, sample_rate=22050),
             sample_rate=22050,
             format="wav",
         )
@@ -156,12 +157,11 @@ class PipecatVoicePipeline:
         if assessment.opt_out_triggered:
             return VoiceTurnOutcome(assessment=assessment, receipt=None, synthesis=None)
         if not self.policy.check_outbound(event.destination, event.channel, event.local_hour, event.utterance):
-            blocked = OperationReceipt(
-                operation_id=event.operation_id,
-                operator=operator,
-                action="VOICE_TURN",
-                result="BLOCKED",
-                reason="COMPLIANCE_POLICY_DENIED",
+            blocked = self.enforcer.record_blocked(
+                event.operation_id,
+                operator,
+                "VOICE_TURN",
+                "COMPLIANCE_POLICY_DENIED",
             )
             return VoiceTurnOutcome(assessment=assessment, receipt=blocked, synthesis=None)
         action = "TRANSFER_HUMAN" if assessment.requires_human_escalation else "VOICE_TURN"

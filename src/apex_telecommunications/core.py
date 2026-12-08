@@ -117,6 +117,21 @@ class ContractEnforcer:
             self._attempts[operation_id] = receipt
             return receipt
 
+    def record_blocked(
+        self, operation_id: str, operator: str, action: str, reason: str
+    ) -> OperationReceipt:
+        if not all(isinstance(v, str) and v.strip() for v in (operation_id, operator, action, reason)):
+            raise ValueError("Operation, operator, action and reason are required")
+        with self._lock:
+            prior = self._attempts.get(operation_id)
+            if prior is not None:
+                if (prior.operator, prior.action) != (operator, action):
+                    raise ValueError("Operation ID already bound to a different operator or action")
+                return prior
+            receipt = self._record(operation_id, operator, action, "BLOCKED", reason)
+            self._attempts[operation_id] = receipt
+            return receipt
+
     def reconcile(self, operation_id: str) -> OperationReceipt:
         """Recheck a dispatched operation without submitting it again."""
         with self._lock:

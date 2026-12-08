@@ -197,15 +197,23 @@ def _goertzel_power(samples: list[int], target_freq: float, sample_rate: int) ->
     return q1 * q1 + q2 * q2 - q1 * q2 * coeff
 
 
-def detect_dtmf_frame(samples: list[int], sample_rate: int = 8000, min_power: float = 1e8) -> str | None:
+def detect_dtmf_frame(samples: list[int], sample_rate: int = 8000, min_snr_ratio: float = 3.0) -> str | None:
     if len(samples) < 64:
+        return None
+    total_energy = sum(float(s) * float(s) for s in samples)
+    if total_energy <= 1e4:
         return None
     low_powers = [_goertzel_power(samples, f, sample_rate) for f in DTMF_LOW_BAND]
     high_powers = [_goertzel_power(samples, f, sample_rate) for f in DTMF_HIGH_BAND]
-    row_idx = max(range(len(low_powers)), key=lambda i: low_powers[i])
-    col_idx = max(range(len(high_powers)), key=lambda i: high_powers[i])
-    if low_powers[row_idx] < min_power or high_powers[col_idx] < min_power:
+    low_sorted = sorted(low_powers, reverse=True)
+    high_sorted = sorted(high_powers, reverse=True)
+    if low_sorted[0] < low_sorted[1] * min_snr_ratio or high_sorted[0] < high_sorted[1] * min_snr_ratio:
         return None
+    min_band_energy = 0.05 * total_energy * float(len(samples))
+    if (low_sorted[0] + high_sorted[0]) < min_band_energy:
+        return None
+    row_idx = low_powers.index(low_sorted[0])
+    col_idx = high_powers.index(high_sorted[0])
     return DTMF_GRID[row_idx][col_idx]
 
 

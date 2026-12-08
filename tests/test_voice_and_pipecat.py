@@ -49,6 +49,12 @@ class VoiceAndPipecatTests(unittest.TestCase):
         detected = detect_dtmf_sequence(samples, sample_rate=8000, window_ms=40)
         self.assertEqual(detected, sequence)
 
+        quiet_samples = synthesize_dtmf("808", sample_rate=8000, amplitude=2000)
+        self.assertEqual(detect_dtmf_sequence(quiet_samples, sample_rate=8000), "808")
+
+        broadband_noise = [((i * 1103515245 + 12345) % 20000) - 10000 for i in range(640)]
+        self.assertEqual(detect_dtmf_sequence(broadband_noise, sample_rate=8000), "")
+
     def test_rtp_chunking_and_vad_speech_detection(self) -> None:
         silence = [0] * 1600
         burst = synthesize_dtmf("5", sample_rate=8000, tone_ms=120, gap_ms=0)
@@ -99,6 +105,7 @@ class VoiceAndPipecatTests(unittest.TestCase):
             self.assertEqual(quiet.receipt.result, "BLOCKED")
             self.assertEqual(quiet.receipt.reason, "COMPLIANCE_POLICY_DENIED")
             self.assertIsNone(quiet.synthesis)
+            self.assertIn("op-v2", [r.operation_id for r in store.load_all()])
 
             stop_turn = pipeline.handle_turn(
                 PipecatBridgeEvent("s1", "sms", "+18085550199", "STOP", 14, "op-v3")
