@@ -1,12 +1,17 @@
 """Fail-closed operation receipts for the telecom control plane."""
 
+from __future__ import annotations
+
 import hashlib
 import json
 import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from threading import RLock
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
+
+if TYPE_CHECKING:
+    from .persistence import ReceiptStore
 
 State = Literal["BLOCKED", "SUBMITTED", "COMPLETED", "FAILED", "UNCONFIRMED"]
 ProviderState = Literal["queued", "ringing", "in-progress", "completed", "failed"]
@@ -54,18 +59,21 @@ class OperationReceipt:
 class ContractEnforcer:
     """Submit through an explicit adapter and check outcome by provider ID."""
 
-    def __init__(self) -> None:
-        self._receipts: list[OperationReceipt] = []
+    def __init__(self, store: ReceiptStore | None = None) -> None:
+        self._store = store
+        self._receipts: list[OperationReceipt] = store.load_all() if store is not None else []
         self._preconditions: dict[str, Callable[[Any], bool]] = {}
         self._routes: dict[str, tuple[Submit, ReadBack]] = {}
         self._attempts: dict[str, OperationReceipt] = {}
+        for receipt in self._receipts:
+            self._attempts[receipt.operation_id] = receipt
         self._lock = RLock()
 
     def register_precondition(self, action: str, check: Callable[[Any], bool]) -> None:
         self._preconditions[action] = check
 
     def register_route(self, action: str, submit: Submit, read_back: ReadBack) -> None:
-        if submit is read_back:
+        if cast(object, submit) is cast(object, read_back):
             raise ValueError("Submission and provider readback must be separate")
         with self._lock:
             if action in self._routes:
@@ -89,7 +97,6 @@ class ContractEnforcer:
             if route is None:
                 return self._record(operation_id, operator, action, "BLOCKED", "NO_PROVIDER_ROUTE")
 
-            # Reserve before the call. Even an ambiguous effect must not cause a second dispatch.
             self._attempts[operation_id] = self._record(
                 operation_id, operator, action, "UNCONFIRMED", "SUBMISSION_STARTED"
             )
@@ -173,6 +180,8 @@ class ContractEnforcer:
             previous_sha256=self._receipts[-1].sha256 if self._receipts else None,
         )
         self._receipts.append(receipt)
+        if self._store is not None:
+            self._store.append(receipt)
         return receipt
 
     @property
