@@ -8,12 +8,16 @@ from pathlib import Path
 from typing import Literal, Protocol
 
 from .cognition import CompliancePolicy, PipecatBridgeEvent, TurnAssessment, classify_utterance
+from .conversation import (
+    PolicyBoundedResponder,
+    PreCallContext,
+    ResponseGenerator,
+    SttEngine,
+    TranscriptResult,
+    VoiceProviderUnavailableError,
+)
 from .core import ContractEnforcer, OperationReceipt, ProviderObservation, ReadBack, Submit
 from .voice import bytes_to_pcm16, encode_wav_pcm16, synthesize_dtmf
-
-
-class VoiceProviderUnavailableError(RuntimeError):
-    """Raised when an external voice engine binary, model, or credential is missing."""
 
 
 @dataclass(frozen=True)
@@ -139,6 +143,8 @@ class VoiceTurnOutcome:
     assessment: TurnAssessment
     receipt: OperationReceipt | None
     synthesis: VoiceSynthesisResult | None
+    transcript: TranscriptResult | None = None
+    reply_text: str | None = None
 
 
 class PipecatVoicePipeline:
@@ -147,35 +153,152 @@ class PipecatVoicePipeline:
         enforcer: ContractEnforcer,
         policy: CompliancePolicy,
         tts: TtsEngine,
+        stt: SttEngine | None = None,
+        responder: ResponseGenerator | None = None,
     ) -> None:
         self.enforcer = enforcer
         self.policy = policy
         self.tts = tts
+        self.stt = stt
+        self.responder: ResponseGenerator = responder or PolicyBoundedResponder()
 
-    def handle_turn(self, event: PipecatBridgeEvent, operator: str = "pipecat-cognition") -> VoiceTurnOutcome:
+    def handle_turn(
+        self,
+        event: PipecatBridgeEvent,
+        operator: str = "pipecat-cognition",
+        pre_call: PreCallContext | None = None,
+        transcript: TranscriptResult | None = None,
+    ) -> VoiceTurnOutcome:
         assessment = classify_utterance(event.utterance)
         if assessment.opt_out_triggered:
-            return VoiceTurnOutcome(assessment=assessment, receipt=None, synthesis=None)
-        if not self.policy.check_outbound(event.destination, event.channel, event.local_hour, event.utterance):
-            blocked = self.enforcer.record_blocked(
-                event.operation_id,
-                operator,
-                "VOICE_TURN",
-                "COMPLIANCE_POLICY_DENIED",
+            return VoiceTurnOutcome(
+                assessment=assessment, receipt=None, synthesis=None, transcript=transcript
             )
-            return VoiceTurnOutcome(assessment=assessment, receipt=blocked, synthesis=None)
-        action = "TRANSFER_HUMAN" if assessment.requires_human_escalation else "VOICE_TURN"
+        if not self.policy.check_outbound(
+            event.destination, event.channel, event.local_hour, event.utterance
+        ):
+            blocked = self.enforcer.record_blocked(
+                event.operation_id, operator, "VOICE_TURN", "COMPLIANCE_POLICY_DENIED"
+            )
+            return VoiceTurnOutcome(
+                assessment=assessment, receipt=blocked, synthesis=None, transcript=transcript
+            )
+        return self._execute_and_speak(event, assessment, operator, pre_call, transcript)
+
+    def _execute_and_speak(
+        self,
+        event: PipecatBridgeEvent,
+        assessment: TurnAssessment,
+        operator: str,
+        pre_call: PreCallContext | None,
+        transcript: TranscriptResult | None,
+    ) -> VoiceTurnOutcome:
+        try:
+            draft = self.responder.generate_reply(assessment, pre_call)
+        except VoiceProviderUnavailableError:
+            blocked = self.enforcer.record_blocked(
+                event.operation_id, operator, "VOICE_TURN", "RESPONDER_UNAVAILABLE"
+            )
+            return VoiceTurnOutcome(
+                assessment=assessment, receipt=blocked, synthesis=None, transcript=transcript
+            )
+        if draft.blocked_concession is not None:
+            blocked = self.enforcer.record_blocked(
+                event.operation_id, operator, "VOICE_TURN", "PROHIBITED_CONCESSION_BLOCKED"
+            )
+            return VoiceTurnOutcome(
+                assessment=assessment, receipt=blocked, synthesis=None, transcript=transcript
+            )
+        action = draft.action_override or (
+            "TRANSFER_HUMAN" if assessment.requires_human_escalation else "VOICE_TURN"
+        )
         receipt = self.enforcer.execute(
             event.operation_id,
             operator,
             action,
             context={"session_id": event.session_id, "destination": event.destination},
         )
-        synthesis: VoiceSynthesisResult | None = None
-        if receipt.result in {"SUBMITTED", "COMPLETED"}:
-            reply_text = "911" if assessment.intent == "EMERGENCY" else "0" if assessment.requires_human_escalation else "1"
+        return self._synthesize_safe(
+            event, assessment, operator, action, receipt, draft.text, transcript
+        )
+
+    def _synthesize_safe(
+        self,
+        event: PipecatBridgeEvent,
+        assessment: TurnAssessment,
+        operator: str,
+        action: str,
+        receipt: OperationReceipt,
+        reply_text: str,
+        transcript: TranscriptResult | None,
+    ) -> VoiceTurnOutcome:
+        if receipt.result not in {"SUBMITTED", "COMPLETED"} or not reply_text:
+            return VoiceTurnOutcome(
+                assessment=assessment,
+                receipt=receipt,
+                synthesis=None,
+                transcript=transcript,
+                reply_text=reply_text,
+            )
+        try:
             synthesis = self.tts.synthesize(reply_text)
-        return VoiceTurnOutcome(assessment=assessment, receipt=receipt, synthesis=synthesis)
+        except (VoiceProviderUnavailableError, ValueError):
+            blocked = self.enforcer.record_blocked(
+                f"{event.operation_id}:tts", operator, action, "TTS_PROVIDER_UNAVAILABLE"
+            )
+            return VoiceTurnOutcome(
+                assessment=assessment,
+                receipt=blocked,
+                synthesis=None,
+                transcript=transcript,
+                reply_text=reply_text,
+            )
+        return VoiceTurnOutcome(
+            assessment=assessment,
+            receipt=receipt,
+            synthesis=synthesis,
+            transcript=transcript,
+            reply_text=reply_text,
+        )
+
+    def handle_audio_turn(
+        self,
+        session_id: str,
+        destination: str,
+        audio_bytes: bytes,
+        local_hour: int,
+        operation_id: str,
+        pre_call: PreCallContext | None = None,
+        operator: str = "pipecat-cognition",
+    ) -> VoiceTurnOutcome:
+        if self.stt is None:
+            blocked = self.enforcer.record_blocked(
+                operation_id, operator, "VOICE_TURN", "STT_NOT_CONFIGURED"
+            )
+            return VoiceTurnOutcome(
+                assessment=classify_utterance(""), receipt=blocked, synthesis=None
+            )
+        try:
+            tx = self.stt.transcribe(audio_bytes)
+        except VoiceProviderUnavailableError:
+            blocked = self.enforcer.record_blocked(
+                operation_id, operator, "VOICE_TURN", "STT_PROVIDER_UNAVAILABLE"
+            )
+            return VoiceTurnOutcome(
+                assessment=classify_utterance(""), receipt=blocked, synthesis=None
+            )
+        event = PipecatBridgeEvent(
+            session_id=session_id,
+            channel="voice",
+            destination=destination,
+            utterance=tx.text,
+            local_hour=local_hour,
+            operation_id=operation_id,
+        )
+        return self.handle_turn(event, operator=operator, pre_call=pre_call, transcript=tx)
+
+    def recover_turn(self, operation_id: str) -> OperationReceipt:
+        return self.enforcer.reconcile(operation_id)
 
 
 def make_inprocess_voice_route(provider_prefix: str = "pipecat") -> tuple[Submit, ReadBack]:

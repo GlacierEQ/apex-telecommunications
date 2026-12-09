@@ -9,6 +9,9 @@ from .telecom_math import analyze_sms_payload, normalize_e164
 TurnIntent = Literal["OPT_OUT_STOP", "EMERGENCY", "TRANSFER_HUMAN", "CONFIRM", "REPEAT", "QUERY"]
 
 STOP_KEYWORDS = frozenset({"STOP", "STOPALL", "UNSUBSCRIBE", "CANCEL", "END", "QUIT"})
+OPT_OUT_PHRASE_PATTERN = re.compile(
+    r"\b(please\s+stop|unsubscribe\s+me|opt\s+me\s+out|do\s+not\s+call)\b", re.IGNORECASE
+)
 EMERGENCY_PATTERN = re.compile(r"\b(911|emergency|medical|fire|police|ambulance)\b", re.IGNORECASE)
 TRANSFER_PATTERN = re.compile(
     r"\b(human|agent|representative|operator|supervisor|speak to someone)\b", re.IGNORECASE
@@ -71,7 +74,9 @@ class CompliancePolicy:
 def classify_utterance(text: str) -> TurnAssessment:
     stripped = text.strip()
     upper_token = re.sub(r"[^A-Z]", "", stripped.upper())
-    if upper_token in STOP_KEYWORDS and len(stripped.split()) <= 2:
+    if (upper_token in STOP_KEYWORDS and len(stripped.split()) <= 2) or bool(
+        OPT_OUT_PHRASE_PATTERN.search(stripped)
+    ):
         return TurnAssessment(
             intent="OPT_OUT_STOP",
             requires_human_escalation=False,
